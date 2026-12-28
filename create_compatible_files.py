@@ -794,7 +794,7 @@ def body_morph(layers, name, gender="female"):
         data = one_mesh(path.read_bytes())
         if np.array_equal(data[("u0",)], target[("u0",)]) and data[("p",)].shape == target[("p",)].shape:
             return path, data, target
-    raise ValueError("No UV-compatible source body found for " + name)
+    raise ValueError("No UV-compatible source body found for " + str(name))
 
 
 def effective_body(layers, gender="female"):
@@ -829,7 +829,13 @@ def select_morph_template(src, prefix, asset, base):
 
 
 def transfer_accessory(source, output, layers, folder, targets, gender="female",
-                       basename=None, skip_zero_effect=False):
+                       basename=None, skip_zero_effect=False, optional_targets=None):
+    # Fixed profiles are mandatory; adaptive bindings may fail independently.
+    optional = {attr: file for attr, file in (optional_targets or {}).items()
+                if attr not in targets}
+    all_targets = {**targets, **optional}
+    if not all_targets:
+        return 0
     prefix = gender + "_accessories_" + (basename or folder)
     attachment_dir = PORTRAITS / "attachments" / (gender + "_accessories")
     src = source / attachment_dir / folder
@@ -851,68 +857,83 @@ def transfer_accessory(source, output, layers, folder, targets, gender="female",
     effective = effective_body(layers, gender)[("p",)].reshape(-1, 3)
     effective_tree = cKDTree(effective)
     cache = {}
-    declarations, attributes = [], []
+    declarations, attributes, generated_optional = [], [], []
     dst.mkdir(parents=True, exist_ok=True)
-    for attr, file in targets.items():
+    for attr, file in all_targets.items():
         if re.search(r'\bname\s*=\s*"bs_body_' + re.escape(attr) + r'"', asset):
             continue
-        path, body, morph = body_morph(layers, file, gender)
-        p = body[("p",)].reshape(-1, 3).astype(float)
-        delta = morph[("p",)].reshape(-1, 3) - p
-        if not np.isfinite(delta).all():
-            raise ValueError("Non-finite body morph: " + file)
-        if path not in cache:
-            # Permit the verified CBO Animation reordering only when the
-            # point sets agree to within 0.01 game units, in both directions.
-            if (effective_tree.query(p)[0].max() > .01 or
-                    cKDTree(p).query(effective)[0].max() > .01):
-                raise ValueError("Effective body geometry differs from morph source: " + str(path))
-            tri = body[("tri",)].reshape(-1, 3)
-            cache[path] = [surface(q, p, tri) for _, q, _, _ in profiles]
-        transfers = [np.sum(delta[idx] * w[..., None], axis=1) for idx, w in cache[path]]
-        for d in transfers:
-            d[np.linalg.norm(d, axis=1) < .005] = 0
-        if skip_zero_effect and not any(np.any(d) for d in transfers):
+        try:
+            path, body, morph = body_morph(layers, file, gender)
+            p = body[("p",)].reshape(-1, 3).astype(float)
+            delta = morph[("p",)].reshape(-1, 3) - p
+            if not np.isfinite(delta).all():
+                raise ValueError("Non-finite body morph: " + str(file))
+            if path not in cache:
+                # Permit the verified CBO Animation reordering only when the
+                # point sets agree to within 0.01 game units, in both directions.
+                if (effective_tree.query(p)[0].max() > .01 or
+                        cKDTree(p).query(effective)[0].max() > .01):
+                    raise ValueError("Effective body geometry differs from morph source: " + str(path))
+                tri = body[("tri",)].reshape(-1, 3)
+                cache[path] = [surface(q, p, tri) for _, q, _, _ in profiles]
+            transfers = [np.sum(delta[idx] * w[..., None], axis=1) for idx, w in cache[path]]
+            for d in transfers:
+                d[np.linalg.norm(d, axis=1) < .005] = 0
+            if (skip_zero_effect or attr in optional) and not any(np.any(d) for d in transfers):
+                continue
+            blob = bytearray(template)
+            for (h, q, tr, base_normal), g, d in zip(profiles, tg, transfers):
+                pos = q + d
+                n = unit(h[("n",)].reshape(-1, 3) + normals(pos, tr) - base_normal)
+                tangents = h[("ta",)].reshape(-1, 4).copy()
+                tangents[:, :3] = unit(tangents[:, :3] - n * np.sum(tangents[:, :3] * n, axis=1, keepdims=True))
+
+                def put(key, values):
+                    offset, count, dtype = g[key]
+                    arr = np.asarray(values, dtype="<f4" if dtype == "f" else "<i4").ravel()
+                    if arr.size != count or not np.isfinite(arr).all():
+                        raise ValueError("Invalid generated field: " + str(key))
+                    blob[offset:offset + count * 4] = arr.tobytes()
+
+                put(("p",), pos)
+                put(("n",), n)
+                put(("ta",), tangents)
+                put(("u0",), h[("u0",)])
+                put(("tri",), h[("tri",)])
+                put(("aabb", "min"), pos.min(0))
+                put(("aabb", "max"), pos.max(0))
+                center = (pos.min(0) + pos.max(0)) / 2
+                put(("boundingsphere",), np.r_[center, np.linalg.norm(pos-center, axis=1).max()])
+            name = prefix + "_bs_" + attr
+            stem = name
+            suffix = 0
+            while ((src / (name + ".mesh")).exists() or
+                   re.search(r'\bid\s*=\s*"' + re.escape(name) + r'"', asset) or
+                   (dst / (name + ".mesh")).exists()):
+                suffix += 1
+                name = f"{stem}_adaptive_{suffix}"
+            # Some assets use a distinct object name in their morph files.
+            old = (template_stem + "Shape").encode() + b"\0"
+            if blob.count(old) == 1:
+                blob = blob.replace(old, (name + "Shape").encode() + b"\0", 1)
+            verified = list(groups(blob).values())
+            if len(verified) != len(profiles):
+                raise ValueError("Generated mesh group count changed")
+            for g, (h, _, _, _) in zip(verified, profiles):
+                actual = arrays(blob, g)
+                if not (np.array_equal(actual[("tri",)], h[("tri",)]) and
+                        np.array_equal(actual[("u0",)], h[("u0",)])):
+                    raise ValueError("Generated topology or UV mismatch")
+        except (OSError, ValueError, AssertionError, KeyError, IndexError, TypeError, struct.error) as exc:
+            if attr not in optional:
+                raise
+            print(f"WARNING: {gender}/{basename or folder}: optional morph {attr}: {exc}; skipped")
             continue
-        blob = bytearray(template)
-        for (h, q, tr, base_normal), g, d in zip(profiles, tg, transfers):
-            pos = q + d
-            n = unit(h[("n",)].reshape(-1, 3) + normals(pos, tr) - base_normal)
-            tangents = h[("ta",)].reshape(-1, 4).copy()
-            tangents[:, :3] = unit(tangents[:, :3] - n * np.sum(tangents[:, :3] * n, axis=1, keepdims=True))
-
-            def put(key, values):
-                offset, count, dtype = g[key]
-                arr = np.asarray(values, dtype="<f4" if dtype == "f" else "<i4").ravel()
-                if arr.size != count or not np.isfinite(arr).all():
-                    raise ValueError("Invalid generated field: " + str(key))
-                blob[offset:offset + count * 4] = arr.tobytes()
-
-            put(("p",), pos)
-            put(("n",), n)
-            put(("ta",), tangents)
-            put(("u0",), h[("u0",)])
-            put(("tri",), h[("tri",)])
-            put(("aabb", "min"), pos.min(0))
-            put(("aabb", "max"), pos.max(0))
-            center = (pos.min(0) + pos.max(0)) / 2
-            put(("boundingsphere",), np.r_[center, np.linalg.norm(pos-center, axis=1).max()])
-        name = prefix + "_bs_" + attr
-        # Some assets use a distinct object name in their morph files.
-        old = (template_stem + "Shape").encode() + b"\0"
-        if blob.count(old) == 1:
-            blob = blob.replace(old, (name + "Shape").encode() + b"\0", 1)
-        verified = list(groups(blob).values())
-        if len(verified) != len(profiles):
-            raise ValueError("Generated mesh group count changed")
-        for g, (h, _, _, _) in zip(verified, profiles):
-            actual = arrays(blob, g)
-            if not (np.array_equal(actual[("tri",)], h[("tri",)]) and
-                    np.array_equal(actual[("u0",)], h[("u0",)])):
-                raise ValueError("Generated topology or UV mismatch")
         (dst / (name + ".mesh")).write_bytes(blob)
         declarations.append(f'\tblend_shape = {{ id = "{name}" type = "{name}.mesh" }}')
         attributes.append(f'\tattribute = {{ name = "bs_body_{attr}" blend_shape = "{name}" }}')
+        if attr in optional:
+            generated_optional.append(attr)
     if declarations:
         # These original supported assets contain one pdxmesh and one entity.
         if asset.count("pdxmesh = {") != 1 or asset.count("entity = {") != 1 or "\n\tmeshsettings" not in asset:
@@ -921,6 +942,8 @@ def transfer_accessory(source, output, layers, folder, targets, gender="female",
         end = text.rfind("}")
         text = text[:end] + "\n".join(attributes) + "\n" + text[end:]
         (dst / (prefix + ".asset")).write_text(text, encoding="utf-8")
+    if generated_optional:
+        print(f"{gender}/{basename or folder}: adaptive morphs added: " + ", ".join(generated_optional))
     return len(declarations)
 
 
@@ -959,6 +982,7 @@ def discover_body_targets(layers, gender, kind):
         "dress": r'(?:breast_shape_[1-4]|breast_size_[23]_(?:max|min)|hips_(?:max|min)|waist_(?:max|min)|butt_size_(?:max_1|max_2|min)|shoulders_(?:max|min)|muscular_type_2|slim_[12]|abs)',
         "legs": r'(?:hips_(?:max|min)|waist_(?:max|min)|butt_size_(?:max_1|max_2|min)|muscular_type_2|slim_[12])',
         "harness": r'(?:shoulders_(?:max|min)|muscular_type_[12]|muscular_[23]|slim_[12]|abs|chest_(?:max|min)|waist_(?:max|min)|arms_(?:max|min))',
+        "clothing": r'(?:breast_shape_\d+|breast_size(?:_\d+)?_(?:max|min)|hips_(?:max|min)|waist_(?:max|min)|butt_size_(?:max(?:_\d+)?|min)|shoulders_(?:max|min)|muscular_type_\d+|muscular_[23]|slim_\d+|abs|chest_(?:max|min)|arms_(?:max|min)|thighs_(?:max|min)|legs_(?:max|min)|neck_(?:max|min)|fat_1|gaunt_1|old_1)',
     }[kind]
     targets = {}
     for block in re.findall(r'\battribute\s*=\s*\{([^{}]*)\}', text):
@@ -972,32 +996,97 @@ def discover_body_targets(layers, gender, kind):
     return targets
 
 
-def generate_morph_profile(source, output, layers, profile):
-    """Generate local morphs; isolate body-dependent outfits in their own staging."""
-    total = 0
-    for folder, targets in PROFILES[profile].items():
-        count = transfer_accessory(source, output, layers, folder, targets)
-        print(f"{profile}: {folder}: {count} new morphs")
-        total += count
-    if profile == "cbo":
-        for gender, folder, basename, kind in DISCOVERED_CBO:
-            label = gender + "/" + (basename or folder)
-            candidates = discover_body_targets(layers, gender, kind)
-            if not candidates:
-                print(f"WARNING: discovered CBO {label}: no supported CBO morph bindings available; unchanged")
+# The seven supported garment models, using their actual folder/base names.
+# Collars remain untouched: they are rigid accessories, not clothing profiles.
+CLOTHING_MODELS = (
+    ("female", "lida_l_harness_1", None),
+    ("female", "lida_skimpy_plate", None),
+    *((gender, folder, basename) for gender, folder, basename, _ in DISCOVERED_CBO),
+)
+
+
+def accessory_relative(gender, folder, basename=None):
+    prefix = gender + "_accessories_" + (basename or folder)
+    return PORTRAITS / "attachments" / (gender + "_accessories") / folder / (prefix + ".asset")
+
+
+def discover_clothing_models(source):
+    """Keep known models stable and discover additional named garment assets.
+
+    A future garment needs a matching base mesh and must pass the existing
+    skinless-template, geometry and topology validation before generation.
+    Unknown accessory types (especially collars) are deliberately not guessed.
+    """
+    models = list(CLOTHING_MODELS)
+    keys = {(gender, folder, basename or folder) for gender, folder, basename in models}
+    clothing_name = re.compile(r'(?:^|_)(?:dress|harness|plate|armor|armour|robe|shirt|trousers|skirt|pants|outfit|clothing)(?:_|$)')
+    for gender in ("female", "male"):
+        folder_root = source / PORTRAITS / "attachments" / (gender + "_accessories")
+        prefix = gender + "_accessories_"
+        for asset in sorted(folder_root.glob("*/*.asset")):
+            if not asset.stem.startswith(prefix) or not asset.with_suffix(".mesh").is_file():
                 continue
+            name = asset.stem[len(prefix):]
+            key = (gender, asset.parent.name, name)
+            if key in keys or "collar" in name.lower() or not clothing_name.search(name.lower()):
+                continue
+            models.append((gender, asset.parent.name, name if name != asset.parent.name else None))
+            keys.add(key)
+    return models
+
+
+def generate_morph_profile(source, output, layers, profile):
+    """One pass per garment; fixed morphs remain required, others adaptive."""
+    if profile not in PROFILES:
+        raise ValueError("Unknown morph profile: " + profile)
+    total = 0
+    discovered = {}
+    for gender in ("female", "male"):
+        try:
+            discovered[gender] = discover_body_targets(layers, gender, "clothing")
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: {profile}: {gender} body bindings: {exc}; fixed profiles only")
+            discovered[gender] = {}
+    for gender, folder, basename in discover_clothing_models(source):
+        label = gender + "/" + (basename or folder)
+        required = PROFILES[profile].get(folder, {}) if gender == "female" and basename is None else {}
+        # Keep the validated required attributes, but respect a real binding
+        # if a newer body asset has moved or renamed a corresponding file.
+        fixed = {attr: discovered[gender].get(attr, file) for attr, file in required.items()}
+        candidates = {attr: file for attr, file in discovered[gender].items() if attr not in fixed}
+        if not fixed and not candidates:
+            continue
+        if candidates:
+            print(f"{profile}: {label}: adaptive candidates: " + ", ".join(candidates))
+        with tempfile.TemporaryDirectory(prefix="skimpy-morph-") as directory:
+            scratch = Path(directory)
             try:
-                with tempfile.TemporaryDirectory(prefix="skimpy-morph-") as directory:
-                    scratch = Path(directory)
-                    count = transfer_accessory(source, scratch, layers, folder, candidates,
-                                               gender, basename, skip_zero_effect=True)
-                    if count:
-                        shutil.copytree(scratch, output, dirs_exist_ok=True)
-                    total += count
-                    print(f"cbo: {label}: {count} new morphs (discovered profile)")
-            except (OSError, ValueError, AssertionError, KeyError, IndexError, struct.error) as exc:
-                print(f"WARNING: discovered CBO {label}: {exc}; unchanged")
+                count = transfer_accessory(source, scratch, layers, folder, fixed,
+                                           gender, basename, optional_targets=candidates)
+            except (OSError, ValueError, AssertionError, KeyError, IndexError, TypeError, struct.error) as exc:
+                if fixed:
+                    # Preserve the earlier strict staging guarantee for fixed profiles.
+                    raise
+                print(f"WARNING: {profile}: {label}: {exc}; unchanged")
+                continue
+            if count:
+                # Do not swallow publication failures or publish incomplete assets.
+                shutil.copytree(scratch, output, dirs_exist_ok=True)
+            total += count
+            print(f"{profile}: {label}: {count} new morphs (fixed + adaptive)")
     return total
+
+
+def restore_original_unadapted_assets(source, base, output):
+    """Prevent inheriting a Vanilla-generated morph asset on an incompatible CBO body."""
+    for gender, folder, basename in discover_clothing_models(source):
+        rel = accessory_relative(gender, folder, basename)
+        original, vanilla, override = source / rel, base / rel, output / rel
+        if (original.is_file() and vanilla.is_file() and not override.exists()
+                and original.read_bytes() != vanilla.read_bytes()):
+            override.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, override)
+            print(f"cbo: {gender}/{basename or folder}: original asset retained (no CBO morph override)")
 
 
 def generate_morphs(source, output, layers, profile):
@@ -1037,6 +1126,7 @@ def stage_install(source, stage, root, version, game, selections, cfp_cbo_patch,
         count = generate_for_layers(cbo, output)
         if morphs:
             count += generate_morphs(source, output, [game, *cbo], "cbo")
+            restore_original_unadapted_assets(source, base, output)
         if not count:
             raise ValueError("No matching CBO files generated. Check the selected directories.")
         write_install_metadata(stage, root, name, version)
@@ -1161,3 +1251,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
